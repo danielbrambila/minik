@@ -1,0 +1,176 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <Adafruit_PWMServoDriver.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
+#include <math.h>
+
+// ============================================================
+//  robot v01.0 - CONFIGURACIÓN DE ALTO RENDIMIENTO
+//  ESP32-C3 Super Mini + PCA9685 + 8x MG90S
+// ============================================================
+
+#define SERVICE_UUID            "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
+#define CHARACTERISTIC_UUID_RX  "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"
+#define CHARACTERISTIC_UUID_TX  "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"
+
+// Pines I2C ESP32-C3
+const int PIN_SDA = 8;
+const int PIN_SCL = 9;
+
+Adafruit_PWMServoDriver pwm = Adafruit_PWMServoDriver(0x40);
+const int PCA_FREQ_HZ = 200;
+
+// Canales PCA9685
+const int CH_CA = 0; const int CH_RA = 1; // Pata A
+const int CH_CB = 2; const int CH_RB = 3; // Pata B
+const int CH_CC = 4; const int CH_RC = 5; // Pata C
+const int CH_CD = 6; const int CH_RD = 7; // Pata D
+
+// Dirección de giro (Ajustar según montaje)
+int DIR_CA = -1; int DIR_RA =  1;
+int DIR_CB =  1; int DIR_RB = -1;
+int DIR_CC =  1; int DIR_RC =  1;
+int DIR_CD = -1; int DIR_RD = -1;
+
+// Trims de calibración (Ajuste fino tras montaje a 90°)
+int TRIM_CA = 0; int TRIM_RA = 0;
+int TRIM_CB = 0; int TRIM_RB = 0;
+int TRIM_CC = 0; int TRIM_RC = 0;
+int TRIM_CD = 0; int TRIM_RD = 0;
+
+// Fases (Trote sincronizado)
+const float FASE_A = 0.0f;
+const float FASE_B = PI;
+const float FASE_C = 0.0f;
+const float FASE_D = PI;
+
+// --- PARÁMETROS DE MOVIMIENTO AMPLIADO ---
+const float Z_NEUTRO       = -30.0f;  // Altura base (Cuerpo más bajo)
+const float PASO_ALTURA    = 35.0f;   // Elevación de pata (Máximo movimiento)
+float AMP_CADERA_DEG       = 45.0f;   // Amplitud de paso (Zancada larga)
+
+// --- VELOCIDAD ---
+int   marcha_actual = 2;
+float vel_angular   = 0.180f; // Velocidad de ciclo
+
+const float INVERTIR_MARCHA = -1.0f;
+float cmd_vy = 0.0f;
+float tiempo_marcha = 0.0f;
+
+// BLE
+BLECharacteristic *pTxCharacteristic;
+bool deviceConnected = false;
+
+// ============================================================
+// Cinemática y Control
+// ============================================================
+
+int gradosAMicrosegundos(float angulo) {
+    return 600 + (int)(angulo * (2400.0f - 600.0f) / 180.0f);
+}
+
+void resolverRodillaIK(float z_obj, float &q2) {
+    float L1 = 30.0f; 
+    float L2 = 53.8f; 
+    z_obj = constrain(z_obj, -(L1 + L2) + 2.0f, -2.0f);
+    q2 = asinf(z_obj / L2);
+}
+
+void calcularPata(float fase_pata, int dir_c, int dir_r, float &deg_c, float &deg_r, float vy_efectiva) {
+    float osc_c = 0.0f;
+    float z_t   = Z_NEUTRO;
+
+    if (fabsf(vy_efectiva) > 0.05f) {
+        float fase = tiempo_marcha + fase_pata;
+        if (fase >= 2.0f * PI) fase -= 2.0f * PI;
+
+        osc_c = -cosf(fase) * AMP_CADERA_DEG * vy_efectiva; // Movimiento Cadera
+        if (sinf(fase) > 0.0f) z_t += (sinf(fase) * PASO_ALTURA); // Elevación Rodilla
+    }
+
+    deg_c = 90.0f + (osc_c * dir_c);
+    float q2_ik;
+    resolverRodillaIK(z_t, q2_ik);
+    deg_r = 90.0f + (q2_ik * RAD_TO_DEG * dir_r);
+}
+
+inline void escribirServo(int canal, float deg, int trim) {
+    float deg_final = constrain(deg + trim, 5.0f, 175.0f);
+    pwm.writeMicroseconds(canal, gradosAMicrosegundos(deg_final));
+}
+
+void actualizarPata(int idx, float fase, int dc, int dr, int ch_c, int ch_r, int tr_c, int tr_r) {
+    float deg_c, deg_r;
+    calcularPata(fase, dc, dr, deg_c, deg_r, cmd_vy);
+    escribirServo(ch_c, deg_c, tr_c);
+    escribirServo(ch_r, deg_r, tr_r);
+}
+
+// ============================================================
+// BLE Callbacks
+// ============================================================
+
+class MyServerCallbacks: public BLEServerCallbacks {
+    void onConnect(BLEServer* pServer) { deviceConnected = true; };
+    void onDisconnect(BLEServer* pServer) { 
+        deviceConnected = false; 
+        BLEDevice::startAdvertising(); 
+    }
+};
+
+class MyCallbacks: public BLECharacteristicCallbacks {
+    void onWrite(BLECharacteristic *pCharacteristic) {
+        std::string rxValue = pCharacteristic->getValue();
+        if (rxValue.length() > 0) {
+            char cmd = rxValue[0];
+            if (cmd == 'w') cmd_vy = 1.0f * INVERTIR_MARCHA;
+            else if (cmd == 's') cmd_vy = -1.0f * INVERTIR_MARCHA;
+            else if (cmd == 'q') cmd_vy = 0.0f;
+        }
+    }
+};
+
+// ============================================================
+// Setup & Loop
+// ============================================================
+
+void setup() {
+    Wire.begin(PIN_SDA, PIN_SCL);
+    pwm.begin();
+    pwm.setPWMFreq(PCA_FREQ_HZ);
+
+    BLEDevice::init("Cuadrupedo_V1");
+    BLEServer *pServer = BLEDevice::createServer();
+    pServer->setCallbacks(new MyServerCallbacks());
+    BLEService *pService = pServer->createService(SERVICE_UUID);
+    
+    pTxCharacteristic = pService->createCharacteristic(CHARACTERISTIC_UUID_TX, BLECharacteristic::PROPERTY_NOTIFY);
+    pTxCharacteristic->addDescriptor(new BLE2902());
+    
+    BLECharacteristic *pRxChar = pService->createCharacteristic(CHARACTERISTIC_UUID_RX, BLECharacteristic::PROPERTY_WRITE);
+    pRxChar->setCallbacks(new MyCallbacks());
+
+    pService->start();
+    pServer->getAdvertising()->start();
+}
+
+void loop() {
+    static unsigned long lastUpdate = 0;
+    if (millis() - lastUpdate < 20) return;
+    lastUpdate = millis();
+
+    if (fabsf(cmd_vy) > 0.05f) {
+        tiempo_marcha += vel_angular;
+        if (tiempo_marcha >= 2.0f * PI) tiempo_marcha -= 2.0f * PI;
+    } else {
+        tiempo_marcha = 0.0f;
+    }
+
+    actualizarPata(1, FASE_A, DIR_CA, DIR_RA, CH_CA, CH_RA, TRIM_CA, TRIM_RA);
+    actualizarPata(2, FASE_B, DIR_CB, DIR_RB, CH_CB, CH_RB, TRIM_CB, TRIM_RB);
+    actualizarPata(3, FASE_C, DIR_CC, DIR_RC, CH_CC, CH_RC, TRIM_CC, TRIM_RC);
+    actualizarPata(4, FASE_D, DIR_CD, DIR_RD, CH_CD, CH_RD, TRIM_CD, TRIM_RD);
+}
